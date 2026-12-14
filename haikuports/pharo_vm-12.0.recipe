@@ -9,7 +9,7 @@ SOURCE_URI="https://github.com/pharo-project/pharo-vm/archive/$srcGitRev.tar.gz"
 CHECKSUM_SHA256="d990a0e1738f43694087fb459f71fb8a6b3316c74d39dea00284caf7bd57cb8a"
 SOURCE_DIR="pharo-vm-$srcGitRev"
 # Pre-generated C sources (generated/64) from Linux VMMaker build:
-SOURCE_URI_2="file://pharo-vm-generated-64-0b4d5a5.tar.gz"
+SOURCE_URI_2="https://github.com/kuszinger/pharo-vm-haiku/releases/download/v12.0-haiku-beta6/pharo-vm-generated-64-0b4d5a5.tar.gz"
 CHECKSUM_SHA256_2="e63a3d63188554fa3e9f04dced78552fd2e7644cf57752e6b570a34f1e62cbac"
 PATCHES="pharo_vm-12.0.patchset"
 
