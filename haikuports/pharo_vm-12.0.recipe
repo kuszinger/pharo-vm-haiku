@@ -1,0 +1,68 @@
+SUMMARY="Pharo Smalltalk Virtual Machine (64-bit)"
+DESCRIPTION="Pharo is a pure object-oriented programming language and a powerful environment, focused on simplicity and immediate feedback. This package provides the 64-bit Pharo 12 VM with SDL2 and Cairo GUI support."
+HOMEPAGE="https://pharo.org/"
+COPYRIGHT="2010-2026 Pharo Project"
+LICENSE="MIT"
+REVISION="1"
+srcGitRev="0b4d5a5d8e817d5998b6944ed59fead8061ca383"
+SOURCE_URI="https://github.com/pharo-project/pharo-vm/archive/$srcGitRev.tar.gz"
+CHECKSUM_SHA256="d990a0e1738f43694087fb459f71fb8a6b3316c74d39dea00284caf7bd57cb8a"
+SOURCE_DIR="pharo-vm-$srcGitRev"
+# Pre-generated C sources (generated/64) from Linux VMMaker build:
+SOURCE_URI_2="file://pharo-vm-generated-64-0b4d5a5.tar.gz"
+CHECKSUM_SHA256_2="e63a3d63188554fa3e9f04dced78552fd2e7644cf57752e6b570a34f1e62cbac"
+PATCHES="pharo_vm-12.0.patchset"
+
+ARCHITECTURES="all !x86_gcc2"
+SECONDARY_ARCHITECTURES="x86"
+
+PROVIDES="
+	pharo_vm$secondaryArchSuffix = $portVersion
+	cmd:pharo$secondaryArchSuffix = $portVersion
+	"
+REQUIRES="
+	haiku$secondaryArchSuffix
+	lib:libcairo$secondaryArchSuffix
+	lib:libcrypto$secondaryArchSuffix
+	lib:libffi$secondaryArchSuffix
+	lib:libSDL2_2.0$secondaryArchSuffix
+	lib:libssl$secondaryArchSuffix
+	"
+
+BUILD_REQUIRES="
+	haiku${secondaryArchSuffix}_devel
+	devel:libcairo$secondaryArchSuffix
+	devel:libffi$secondaryArchSuffix
+	devel:libSDL2_2.0$secondaryArchSuffix
+	devel:libssl$secondaryArchSuffix
+	"
+BUILD_PREREQUIRES="
+	cmd:cmake
+	cmd:gcc$secondaryArchSuffix
+	cmd:ld$secondaryArchSuffix
+	cmd:ninja
+	cmd:pkg_config$secondaryArchSuffix
+	"
+
+BUILD()
+{
+	mkdir -p build && cp -a "$sourceDir2/generated" build/
+	echo "v10.3.0*10.3.0*10*3*0*0*0*0b4d5a5*2026-12-11" > version.info
+	cmake -B build -G Ninja \
+		-DGENERATE_SOURCES=OFF \
+		-DFEATURE_PLUGIN_UUID=OFF \
+		-DBUILD_BUNDLE=OFF \
+		-DCMAKE_DISABLE_FIND_PACKAGE_Git=TRUE \
+		-DCMAKE_BUILD_TYPE=Release
+	ninja -C build $jobArgs
+}
+
+INSTALL()
+{
+	mkdir -p "$libDir/pharo-vm" "$binDir"
+	cp -a build/build/vm/* "$libDir/pharo-vm/"
+	ln -sf "$(finddir B_SYSTEM_LIB_DIRECTORY)/libSDL2-2.0.so.0" "$libDir/pharo-vm/libSDL2-2.0.so.0"
+	ln -sf "$(finddir B_SYSTEM_LIB_DIRECTORY)/libcairo.so.2" "$libDir/pharo-vm/libcairo.so.2"
+	ln -sf "$libDir/pharo-vm/pharo" "$binDir/pharo"
+	ln -sf "$libDir/pharo-vm/libPharoVMCore.so" "$libDir/libPharoVMCore.so"
+}

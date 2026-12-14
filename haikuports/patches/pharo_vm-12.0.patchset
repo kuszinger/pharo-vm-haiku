@@ -1,0 +1,354 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HaikuPorts <haikuports@haiku-os.org>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] Haiku support for Pharo VM 12.0
+
+---
+diff --git a/cmake/macros.cmake b/cmake/macros.cmake
+index 4d3beae..437fca8 100644
+--- a/cmake/macros.cmake
++++ b/cmake/macros.cmake
+@@ -31,7 +31,7 @@ macro(addIndependentLibraryWithRPATH NAME)
+     else()
+         add_library(${NAME} SHARED ${ARGN})
+     endif()
+-    set_target_properties(${NAME} PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${LIBRARY_OUTPUT_DIRECTORY})
++    set_target_properties(${NAME} PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${LIBRARY_OUTPUT_DIRECTORY} BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
+ endmacro()
+ 
+ macro(get_platform_name VARNAME)
+diff --git a/cmake/plugins.cmake b/cmake/plugins.cmake
+index 1cfdf4d..790bd9b 100644
+--- a/cmake/plugins.cmake
++++ b/cmake/plugins.cmake
+@@ -42,6 +42,8 @@ if (${FEATURE_NETWORK})
+     add_vm_plugin(SocketPlugin FALSE FALSE)
+   if(WIN)
+     target_link_libraries(SocketPlugin PRIVATE "-lws2_32")
++  elseif(CMAKE_SYSTEM_NAME STREQUAL "Haiku")
++    target_link_libraries(SocketPlugin PRIVATE network)
+   endif()
+ endif()
+ 
+diff --git a/src/externalPrimitives.c b/src/externalPrimitives.c
+index c9d3a0e..abc2576 100644
+--- a/src/externalPrimitives.c
++++ b/src/externalPrimitives.c
+@@ -205,7 +205,7 @@ getModuleSymbol(void *module, const char *symbol)
+     return (void*) address;
+ }
+ 
+-#elif defined(__linux__) || defined(__unix__) || defined(__APPLE__)
++#elif defined(__linux__) || defined(__unix__) || defined(__APPLE__) || defined(__HAIKU__)
+ 
+ #include <dlfcn.h>
+ 
+diff --git a/src/pathUtilities.c b/src/pathUtilities.c
+index d834964..887574c 100644
+--- a/src/pathUtilities.c
++++ b/src/pathUtilities.c
+@@ -5,7 +5,7 @@
+ 
+ #ifdef _WIN32
+ #   include <windows.h>
+-#elif defined(__unix__) || defined(__MACH__) || defined(__APPLE__)
++#elif defined(__unix__) || defined(__MACH__) || defined(__APPLE__) || defined(__HAIKU__)
+ #   include <unistd.h>
+ #   include <dirent.h>
+ #else
+diff --git a/src/unix/aio.c b/src/unix/aio.c
+index da0ad51..b30cb83 100644
+--- a/src/unix/aio.c
++++ b/src/unix/aio.c
+@@ -48,7 +48,11 @@
+ #include <signal.h>
+ #include <sys/types.h>
+ #include <sys/time.h>
++#ifndef __HAIKU__
+ #include <sys/epoll.h>
++#else
++#include <sys/select.h>
++#endif
+ #include <sys/ioctl.h>
+ #include <fcntl.h>
+ 
+@@ -119,15 +123,25 @@ aioInit(void)
+ 
+ 	if ((arg = fcntl(signal_pipe_fd[0], F_GETFL, 0)) < 0)
+ 		logErrorFromErrno("fcntl(F_GETFL)");
++	#ifdef O_ASYNC
+ 	if (fcntl(signal_pipe_fd[0], F_SETFL, arg | O_NONBLOCK | O_ASYNC ) < 0)
++#else
++	if (fcntl(signal_pipe_fd[0], F_SETFL, arg | O_NONBLOCK ) < 0)
++#endif
+ 		logErrorFromErrno("fcntl(F_SETFL, O_ASYNC)");
+ 
+ 	if ((arg = fcntl(signal_pipe_fd[1], F_GETFL, 0)) < 0)
+ 		logErrorFromErrno("fcntl(F_GETFL)");
++	#ifdef O_ASYNC
+ 	if (fcntl(signal_pipe_fd[1], F_SETFL, arg | O_NONBLOCK | O_ASYNC | O_APPEND) < 0)
++#else
++	if (fcntl(signal_pipe_fd[1], F_SETFL, arg | O_NONBLOCK | O_APPEND) < 0)
++#endif
+ 		logErrorFromErrno("fcntl(F_SETFL, O_ASYNC)");
+ 
++	#ifdef SIGIO
+ 	signal(SIGIO, sigIOHandler);
++#endif
+ }
+ 
+ /* disable handlers and close all handled non-exteral descriptors */
+@@ -136,7 +150,9 @@ void
+ aioFini(void)
+ {	
+ 	AioUnixDescriptor_removeAll();
++	#ifdef SIGIO
+ 	signal(SIGIO, SIG_DFL);
++#endif
+ }
+ 
+ 
+@@ -209,6 +225,82 @@ aioPoll(long microSeconds){
+ 	return aio_handle_events(timeout);
+ }
+ 
++#ifdef __HAIKU__
++static int
++aio_handle_events(long microSecondsTimeout){
++	fd_set readfds, writefds, exceptfds;
++	int selectReturn;
++	int withError = 0;
++	int maxfd = signal_pipe_fd[0];
++	struct timeval tv;
++
++	FD_ZERO(&readfds);
++	FD_ZERO(&writefds);
++	FD_ZERO(&exceptfds);
++	FD_SET(signal_pipe_fd[0], &readfds);
++
++	AioUnixDescriptor* descriptor = descriptorList;
++	while(descriptor){
++		if(descriptor->mask != 0){
++			if((descriptor->mask & AIO_R) == AIO_R) FD_SET(descriptor->fd, &readfds);
++			if((descriptor->mask & AIO_W) == AIO_W) FD_SET(descriptor->fd, &writefds);
++			if((descriptor->mask & AIO_X) == AIO_X) FD_SET(descriptor->fd, &exceptfds);
++			if(descriptor->fd > maxfd) maxfd = descriptor->fd;
++		}
++		descriptor = descriptor->next;
++	}
++
++	tv.tv_sec = microSecondsTimeout / 1000000;
++	tv.tv_usec = microSecondsTimeout % 1000000;
++
++	heartbeat_poll_enter(microSecondsTimeout);
++
++	sqLowLevelMFence();
++	isPooling = 1;
++
++	selectReturn = select(maxfd + 1, &readfds, &writefds, &exceptfds, &tv);
++
++	sqLowLevelMFence();
++	isPooling = 0;
++
++	interruptFIFOMutex->wait(interruptFIFOMutex);
++	pendingInterruption = false;
++	interruptFIFOMutex->signal(interruptFIFOMutex);
++
++	heartbeat_poll_exit(microSecondsTimeout);
++	aio_flush_pipe(signal_pipe_fd[0]);
++
++	if(selectReturn == -1){
++		if(errno != EINTR && errno != EAGAIN){
++			logErrorFromErrno("select");
++		}
++		return 0;
++	}
++	if(selectReturn == 0){
++		return 0;
++	}
++
++	descriptor = descriptorList;
++	while(descriptor){
++		AioUnixDescriptor* next = descriptor->next;
++		int isRead = FD_ISSET(descriptor->fd, &readfds);
++		int isWrite = FD_ISSET(descriptor->fd, &writefds);
++		int isExcept = FD_ISSET(descriptor->fd, &exceptfds);
++		if(isRead || isWrite || isExcept){
++			descriptor->mask = 0;
++			withError = isExcept ? AIO_X : 0;
++			if(isRead && descriptor->readHandlerFn){
++				descriptor->readHandlerFn(descriptor->fd, descriptor->clientData, AIO_R | withError);
++			}
++			if(isWrite && descriptor->writeHandlerFn){
++				descriptor->writeHandlerFn(descriptor->fd, descriptor->clientData, AIO_W | withError);
++			}
++		}
++		descriptor = next;
++	}
++	return 1;
++}
++#else
+ static int addFDToEPoll(int epollDescriptor, sqInt fd, int events, void* userData){
+ 	struct epoll_event ev;
+ 	ev.events = events;
+@@ -358,6 +450,8 @@ aio_handle_events(long microSecondsTimeout){
+ 	return 1;
+ }
+ 
++#endif
++
+ /*
+  * This function is used to interrupt a aioPoll.
+  * Used when signalling a Pharo semaphore to re-wake the VM and execute code of the image.
+@@ -416,12 +510,21 @@ aioEnable(sqInt fd, void *clientData, int flags)
+ 		 */
+ 		int	arg;
+ 
+-#if defined(O_ASYNC)
++#if defined(__HAIKU__)
++		if ((arg = fcntl(fd, F_GETFL, 0)) < 0)
++			logErrorFromErrno("fcntl(F_GETFL)");
++		if (fcntl(fd, F_SETFL, arg | O_NONBLOCK) < 0)
++			logErrorFromErrno("fcntl(F_SETFL, O_NONBLOCK)");
++#elif defined(O_ASYNC)
+ 		if (fcntl(fd, F_SETOWN, getpid()) < 0)
+ 			logErrorFromErrno("fcntl(F_SETOWN, getpid())");
+ 		if ((arg = fcntl(fd, F_GETFL, 0)) < 0)
+ 			logErrorFromErrno("fcntl(F_GETFL)");
++		#ifdef O_ASYNC
+ 		if (fcntl(fd, F_SETFL, arg | O_NONBLOCK | O_ASYNC) < 0)
++#else
++		if (fcntl(fd, F_SETFL, arg | O_NONBLOCK) < 0)
++#endif
+ 			logErrorFromErrno("fcntl(F_SETFL, O_ASYNC)");
+ 
+ #elif defined(FASYNC)
+diff --git a/src/unix/debugUnix.c b/src/unix/debugUnix.c
+index 67c6bb3..e90c0f1 100644
+--- a/src/unix/debugUnix.c
++++ b/src/unix/debugUnix.c
+@@ -555,6 +555,9 @@ void reportStackState(const char *msg, char *date, int printAll, ucontext_t *uap
+ # elif __FreeBSD__ && __x86_64__
+ 			void *fp = (void *)(uap ? uap->uc_mcontext.mc_rbp: 0);
+ 			void *sp = (void *)(uap ? uap->uc_mcontext.mc_rsp: 0);
++# elif __HAIKU__ && __x86_64__
++			void *fp = (void *)(uap ? uap->uc_mcontext.rbp: 0);
++			void *sp = (void *)(uap ? uap->uc_mcontext.rsp: 0);
+ # elif __OpenBSD__
+ 			void *fp = (void *)(uap ? uap->sc_rbp: 0);
+ 			void *sp = (void *)(uap ? uap->sc_rsp: 0);
+
+diff --git a/cmake/Haiku.cmake b/cmake/Haiku.cmake
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/cmake/Haiku.cmake
+@@ -0,0 +1,108 @@
++option(READ_ONLY_CODE_ZONE "Makes Cogit's code zone never writeable and executable at the same time" OFF)
++
++set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,-rpath=.")
++set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-rpath=.")
++set(CMAKE_MODULE_LINKER_FLAGS "${CMAKE_MODULE_LINKER_FLAGS} -Wl,-rpath=.")
++set(PHARO_BIN_LOCATION "default" CACHE STRING "The default location of the PHARO bin, used by the launch.sh.in")
++
++if(${PHARO_BIN_LOCATION} STREQUAL "default")
++	set(PHARO_BIN_IN_ROOT "`/bin/dirname \"\$0\"`/lib")
++	set(PHARO_BIN_IN_BIN "`/bin/dirname \"\$0\"`/../lib")
++else()
++	set(PHARO_BIN_IN_ROOT ${PHARO_BIN_LOCATION})
++	set(PHARO_BIN_IN_BIN ${PHARO_BIN_LOCATION})
++endif()
++
++function(add_platform_headers)
++target_include_directories(${VM_LIBRARY_NAME}
++PUBLIC
++    ${CMAKE_CURRENT_SOURCE_DIR}/include/pharovm/unix
++    ${CMAKE_CURRENT_SOURCE_DIR}/include/pharovm/common
++)
++endfunction() #add_platform_headers
++
++set(EXTRACTED_SOURCES
++#Platform sources
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/unix/aio.c
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/unix/debugUnix.c
++
++#Virtual Memory functions
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/unix/memoryUnix.c
++
++# Support sources
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/unix/fileDialogUnix.c
++)
++
++set(VM_FRONTEND_SOURCES
++    ${CMAKE_CURRENT_SOURCE_DIR}/src/unix/unixMain.c)
++
++
++macro(add_third_party_dependencies_per_platform)
++	if(${FEATURE_LIB_GIT2})
++        include(cmake/importLibGit2.cmake)
++    endif()
++
++    if(${FEATURE_LIB_FREETYPE2})
++        include(cmake/importFreetype2.cmake)
++    endif()
++
++    if(${FEATURE_LIB_CAIRO})
++        include(cmake/importCairo.cmake)
++    endif()
++
++    if(${FEATURE_LIB_SDL2})
++        include(cmake/importSDL2.cmake)
++    endif()
++endmacro()
++
++
++macro(configure_installables INSTALL_COMPONENT)
++    set(CMAKE_INSTALL_PREFIX "${CMAKE_CURRENT_BINARY_DIR}/build/dist")
++    
++    #Configure the launch scripts and set execution permissions explicitly
++    configure_file(${CMAKE_CURRENT_SOURCE_DIR}/packaging/linux/launch.sh.in
++        ${CMAKE_CURRENT_BINARY_DIR}/tmp/${VM_EXECUTABLE_NAME} @ONLY)
++    file(
++        COPY ${CMAKE_CURRENT_BINARY_DIR}/tmp/${VM_EXECUTABLE_NAME}
++        DESTINATION ${CMAKE_CURRENT_BINARY_DIR}/build/packaging/linux/
++        FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
++    )
++
++    configure_file(${CMAKE_CURRENT_SOURCE_DIR}/packaging/linux/bin/launch.sh.in
++        ${CMAKE_CURRENT_BINARY_DIR}/tmp/bin/${VM_EXECUTABLE_NAME} @ONLY)
++    file(
++        COPY ${CMAKE_CURRENT_BINARY_DIR}/tmp/bin/${VM_EXECUTABLE_NAME}
++        DESTINATION ${CMAKE_CURRENT_BINARY_DIR}/build/packaging/linux/bin/
++        FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
++    )
++
++    install(
++      DIRECTORY "${CMAKE_BINARY_DIR}/build/packaging/linux/"
++      DESTINATION "."
++      USE_SOURCE_PERMISSIONS
++      COMPONENT ${INSTALL_COMPONENT})
++    install(
++      DIRECTORY "${CMAKE_BINARY_DIR}/build/vm/"
++      DESTINATION "lib"
++      USE_SOURCE_PERMISSIONS
++      COMPONENT ${INSTALL_COMPONENT})
++	install(
++		DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/build/libffi/install/lib/"
++		DESTINATION "lib"
++		USE_SOURCE_PERMISSIONS
++		COMPONENT ${INSTALL_COMPONENT}
++		FILES_MATCHING PATTERN ${DYLIB_EXT})
++
++
++	install(
++	    DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/unix/"
++	    DESTINATION include/pharovm
++	    COMPONENT include
++	    FILES_MATCHING PATTERN *.h)
++endmacro()
++
++macro(add_required_libs_per_platform)
++  if(READ_ONLY_CODE_ZONE)
++    target_compile_definitions(${VM_LIBRARY_NAME} PRIVATE READ_ONLY_CODE_ZONE=1)
++  endif()
++endmacro()
