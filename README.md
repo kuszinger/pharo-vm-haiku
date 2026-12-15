@@ -33,7 +33,7 @@ The Pharo VM has been ported to native Haiku with support for:
 
 ### 2.4. GUI and Display (`SDL2DisplayPlugin`)
 * Interactive/GUI sessions leverage Haiku's native SDL2 driver (`SDL_VIDEODRIVER=haiku`), Cairo, and FreeType.
-* Renders directly into native Haiku `app_server` windows using OpenGL software rendering (`llvmpipe`).
+* Renders directly into native Haiku `app_server` windows via OpenGL (with automatic software fallback to `llvmpipe` when hardware acceleration is unavailable).
 
 ---
 
